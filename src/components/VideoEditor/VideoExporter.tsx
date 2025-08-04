@@ -1,10 +1,10 @@
-import React, { useState, useRef } from 'react';
-import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Progress } from '@/components/ui/progress';
-import { VideoTemplate, VideoExportSettings } from '@/types/video-template';
-import { Download, Video } from 'lucide-react';
-import { toast } from 'sonner';
+import React, { useState, useRef, useEffect } from "react";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
+import { VideoTemplate, VideoExportSettings } from "@/types/video-template";
+import { Download, Video } from "lucide-react";
+import { toast } from "sonner";
 
 interface VideoExporterProps {
   template: VideoTemplate;
@@ -14,104 +14,39 @@ export const VideoExporter: React.FC<VideoExporterProps> = ({ template }) => {
   const [isExporting, setIsExporting] = useState(false);
   const [exportProgress, setExportProgress] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const [mediaUrl, setMediaUrl] = useState("");
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  const isVideo = template.backgroundMedia?.file?.type?.startsWith("video");
+  const isImage = template.backgroundMedia?.file?.type?.startsWith("image");
+
+  useEffect(() => {
+    if (template.backgroundMedia?.file) {
+      const url = URL.createObjectURL(template.backgroundMedia.file);
+      setMediaUrl(url);
+
+      // Preload image
+      if (isImage) {
+        const img = new Image();
+        img.src = url;
+        img.onload = () => (imageRef.current = img);
+      }
+
+      return () => URL.revokeObjectURL(url);
+    }
+  }, [template.backgroundMedia?.file]);
 
   const exportSettings: VideoExportSettings = {
-    format: 'mp4',
-    quality: 'high',
+    format: "mp4",
+    quality: "high",
     fps: template.settings.fps,
   };
-
-  const drawFrameAtTime = (ctx: CanvasRenderingContext2D, time: number) => {
-    // Clear canvas
-    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-
-    // Draw background
-    if (template.backgroundMedia?.file) {
-      // For demo purposes, we'll draw a gradient
-      const gradient = ctx.createLinearGradient(0, 0, 0, ctx.canvas.height);
-      gradient.addColorStop(0, '#667eea');
-      gradient.addColorStop(1, '#764ba2');
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-    } else {
-      // Default gradient background
-      const gradient = ctx.createLinearGradient(0, 0, 0, ctx.canvas.height);
-      gradient.addColorStop(0, '#667eea');
-      gradient.addColorStop(1, '#764ba2');
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
-    }
-
-    // Draw text elements
-    template.textElements.forEach(element => {
-      if (time >= element.timing.startTime && time <= element.timing.endTime) {
-        // Calculate animation progress
-        const animationProgress = Math.min(
-          (time - element.timing.startTime) / (element.animation?.duration || 1),
-          1
-        );
-
-        // Apply animation
-        let opacity = 1;
-        let scale = 1;
-        let translateY = 0;
-
-        if (element.animation) {
-          switch (element.animation.type) {
-            case 'fade-in':
-              opacity = animationProgress;
-              break;
-            case 'scale-in':
-              scale = 0.5 + (animationProgress * 0.5);
-              opacity = animationProgress;
-              break;
-            case 'slide-in':
-              translateY = (1 - animationProgress) * 50;
-              opacity = animationProgress;
-              break;
-          }
-        }
-
-        ctx.save();
-        ctx.globalAlpha = opacity;
-        
-        // Position calculation
-        const x = (element.position.x / 100) * ctx.canvas.width;
-        const y = (element.position.y / 100) * ctx.canvas.height + translateY;
-
-        // Text styling
-        ctx.font = `${element.style.fontWeight} ${element.style.fontSize * scale}px ${element.style.fontFamily}`;
-        ctx.fillStyle = element.style.color;
-        ctx.textAlign = element.style.textAlign as CanvasTextAlign;
-        ctx.textBaseline = 'middle';
-
-        // Text shadow
-        if (element.style.textShadow) {
-          ctx.shadowColor = 'rgba(0,0,0,0.8)';
-          ctx.shadowBlur = 4;
-          ctx.shadowOffsetX = 2;
-          ctx.shadowOffsetY = 2;
-        }
-
-        // Handle multi-line text
-        const lines = element.text.split('\n');
-        const lineHeight = element.style.fontSize * scale * 1.2;
-        
-        lines.forEach((line, index) => {
-          const lineY = y + (index - (lines.length - 1) / 2) * lineHeight;
-          ctx.fillText(line, x, lineY);
-        });
-
-        ctx.restore();
-      }
-    });
-  };
-
   const exportVideo = async () => {
     if (!canvasRef.current) {
-      toast.error('Canvas not ready');
+      toast.error("Canvas not ready");
       return;
     }
 
@@ -121,91 +56,178 @@ export const VideoExporter: React.FC<VideoExporterProps> = ({ template }) => {
 
     try {
       const canvas = canvasRef.current;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) throw new Error('Cannot get canvas context');
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Cannot get canvas context");
 
-      // Set canvas size
       canvas.width = template.settings.width;
       canvas.height = template.settings.height;
 
-      // Get canvas stream
-      const stream = canvas.captureStream(template.settings.fps);
-      
-      // Add audio track if available
+      const fps = template.settings.fps;
+      const duration = template.duration;
+      const totalFrames = duration * fps;
+
+      // Draw audio + canvas stream into one MediaStream
+      const canvasStream = canvas.captureStream(fps);
+      const finalStream = new MediaStream();
+
+      // Add canvas video track
+      canvasStream
+        .getVideoTracks()
+        .forEach((track) => finalStream.addTrack(track));
+
+      // Add audio if exists
       if (template.audioTrack?.file) {
         const audio = new Audio();
         audio.src = URL.createObjectURL(template.audioTrack.file);
-        audio.volume = template.audioTrack.volume;
-        
-        // Note: In a real implementation, you would need to properly sync audio
-        // This is a simplified version for demonstration
+        audio.volume = template.audioTrack.volume || 0.7;
+        audioRef.current = audio;
+
+        const audioContext = new AudioContext();
+        const source = audioContext.createMediaElementSource(audio);
+        const dest = audioContext.createMediaStreamDestination();
+        source.connect(dest);
+        source.connect(audioContext.destination);
+
+        dest.stream
+          .getAudioTracks()
+          .forEach((track) => finalStream.addTrack(track));
+
+        await audio.play();
       }
 
-      // Setup MediaRecorder
-      const mediaRecorder = new MediaRecorder(stream, {
-        mimeType: 'video/webm;codecs=vp9',
-        videoBitsPerSecond: exportSettings.quality === 'high' ? 5000000 : 
-                           exportSettings.quality === 'medium' ? 2500000 : 1000000,
+      if (isVideo && videoRef.current) {
+        await videoRef.current.play();
+      }
+
+      const mediaRecorder = new MediaRecorder(finalStream, {
+        mimeType: "video/webm;codecs=vp9",
+        videoBitsPerSecond: 5_000_000,
       });
 
       mediaRecorderRef.current = mediaRecorder;
 
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data.size > 0) {
-          chunksRef.current.push(event.data);
-        }
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data.size > 0) chunksRef.current.push(e.data);
       };
 
       mediaRecorder.onstop = () => {
-        const blob = new Blob(chunksRef.current, { type: 'video/webm' });
+        const blob = new Blob(chunksRef.current, { type: "video/webm" });
         const url = URL.createObjectURL(blob);
-        
-        // Create download link
-        const a = document.createElement('a');
+        const a = document.createElement("a");
         a.href = url;
-        a.download = `${template.name.replace(/\s+/g, '_')}_${Date.now()}.webm`;
+        a.download = `${template.name.replace(/\s+/g, "_")}_${Date.now()}.webm`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
-        
         URL.revokeObjectURL(url);
-        toast.success('Video exported successfully!');
+        toast.success("Video exported successfully!");
         setIsExporting(false);
         setExportProgress(0);
       };
 
-      // Start recording
-      mediaRecorder.start(100); // Capture every 100ms
+      mediaRecorder.start();
 
-      // Animate through the video timeline
-      const fps = template.settings.fps;
-      const totalFrames = template.duration * fps;
-      let currentFrame = 0;
+      // Animation loop
+      let frame = 0;
 
-      const animateFrame = () => {
-        const currentTime = currentFrame / fps;
-        
-        if (currentTime >= template.duration) {
-          mediaRecorder.stop();
-          return;
-        }
+      const drawTextElements = (
+        ctx: CanvasRenderingContext2D,
+        time: number
+      ) => {
+        template.textElements.forEach((element) => {
+          if (
+            time >= element.timing.startTime &&
+            time <= element.timing.endTime
+          ) {
+            const animProgress = Math.min(
+              (time - element.timing.startTime) /
+                (element.animation?.duration || 1),
+              1
+            );
 
-        drawFrameAtTime(ctx, currentTime);
-        
-        currentFrame++;
-        setExportProgress((currentFrame / totalFrames) * 100);
-        
-        // Use setTimeout to control frame rate
-        setTimeout(animateFrame, 1000 / fps);
+            let opacity = 1;
+            let scale = 1;
+            let translateY = 0;
+
+            switch (element.animation?.type) {
+              case "fade-in":
+                opacity = animProgress;
+                break;
+              case "scale-in":
+                scale = 0.5 + animProgress * 0.5;
+                opacity = animProgress;
+                break;
+              case "slide-in":
+                translateY = (1 - animProgress) * 50;
+                opacity = animProgress;
+                break;
+            }
+
+            ctx.save();
+            ctx.globalAlpha = opacity;
+            const x = (element.position.x / 100) * canvas.width;
+            const y = (element.position.y / 100) * canvas.height + translateY;
+            ctx.font = `${element.style.fontWeight} ${
+              element.style.fontSize * scale
+            }px ${element.style.fontFamily}`;
+            ctx.fillStyle = element.style.color;
+            ctx.textAlign = element.style.textAlign as CanvasTextAlign;
+            ctx.textBaseline = "middle";
+
+            if (element.style.textShadow) {
+              ctx.shadowColor = "rgba(0,0,0,0.8)";
+              ctx.shadowBlur = 4;
+              ctx.shadowOffsetX = 2;
+              ctx.shadowOffsetY = 2;
+            }
+
+            const lines = element.text.split("\n");
+            const lineHeight = element.style.fontSize * scale * 1.2;
+            lines.forEach((line, i) => {
+              ctx.fillText(
+                line,
+                x,
+                y + (i - (lines.length - 1) / 2) * lineHeight
+              );
+            });
+
+            ctx.restore();
+          }
+        });
       };
 
-      animateFrame();
+      const renderFrame = () => {
+        const time = frame / fps;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-    } catch (error) {
-      console.error('Export failed:', error);
-      toast.error('Failed to export video');
+        if (isVideo && videoRef.current) {
+          ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
+        } else if (isImage && imageRef.current) {
+          ctx.drawImage(imageRef.current, 0, 0, canvas.width, canvas.height);
+        } else {
+          const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
+          gradient.addColorStop(0, "#667eea");
+          gradient.addColorStop(1, "#764ba2");
+          ctx.fillStyle = gradient;
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+
+        drawTextElements(ctx, time);
+        setExportProgress((frame / totalFrames) * 100);
+        frame++;
+
+        if (frame <= totalFrames) {
+          setTimeout(renderFrame, 1000 / fps);
+        } else {
+          mediaRecorder.stop();
+        }
+      };
+
+      renderFrame();
+    } catch (err) {
+      console.error("Export error:", err);
+      toast.error("Failed to export video");
       setIsExporting(false);
-      setExportProgress(0);
     }
   };
 
@@ -234,25 +256,32 @@ export const VideoExporter: React.FC<VideoExporterProps> = ({ template }) => {
 
         <div className="grid grid-cols-3 gap-2 text-xs text-muted-foreground">
           <div>Format: WebM</div>
-          <div>Quality: {exportSettings.quality}</div>
+          <div>Quality: high</div>
           <div>Duration: {template.duration}s</div>
         </div>
 
-        <Button
-          onClick={exportVideo}
-          disabled={isExporting}
-          className="w-full"
-        >
+        <Button onClick={exportVideo} disabled={isExporting} className="w-full">
           <Download className="h-4 w-4 mr-2" />
-          {isExporting ? 'Exporting...' : 'Export Video'}
+          {isExporting ? "Exporting..." : "Export Video"}
         </Button>
 
         <canvas
           ref={canvasRef}
-          style={{ display: 'none' }}
+          style={{ display: "none" }}
           width={template.settings.width}
           height={template.settings.height}
         />
+
+        {isVideo && mediaUrl && (
+          <video
+            ref={videoRef}
+            src={mediaUrl}
+            muted
+            playsInline
+            preload="auto"
+            style={{ display: "none" }}
+          />
+        )}
       </CardContent>
     </Card>
   );

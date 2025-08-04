@@ -36,7 +36,7 @@ export const useVideoTemplate = () => {
     ],
     audioTrack: {
       file: null,
-      volume: 0.7,
+      volume: 1,
     },
     settings: {
       width: 1080,
